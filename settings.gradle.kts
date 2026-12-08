@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 
 include(":gateway-core")
+include(":server")

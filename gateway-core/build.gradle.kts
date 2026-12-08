@@ -1,7 +1,7 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
-    kotlin("jvm") version "2.1.21"
+    kotlin("jvm")
 }
 
 // Android supports Java 17 bytecode; keep the core compatible so the host app can use it directly.
