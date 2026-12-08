@@ -79,7 +79,7 @@ class PortalServer(
         try {
             when {
                 method == "GET" && path == "/" -> send(output, 200, home())
-                method == "POST" && path == "/buy" -> {
+                method == "POST" && (path == "/buy" || path == "/login") -> {
                     val length = headers["content-length"]?.toIntOrNull() ?: 0
                     if (length !in 1..MAX_FORM) return send(output, 400, page("Bad request", "<p>Please try again.</p>"))
                     val body = ByteArray(length)
@@ -89,7 +89,8 @@ class PortalServer(
                         if (n < 0) return
                         read += n
                     }
-                    buy(output, client.inetAddress, parseForm(String(body, Charsets.UTF_8)))
+                    val form = parseForm(String(body, Charsets.UTF_8))
+                    if (path == "/buy") buy(output, client.inetAddress, form) else login(output, client.inetAddress, form)
                 }
                 method == "GET" && path.startsWith("/wait/") -> wait(output, client.inetAddress, path.removePrefix("/wait/"))
                 else -> send(output, 404, page("Not found", "<p><a href=\"/\">Back to the start</a></p>"))
@@ -103,7 +104,11 @@ class PortalServer(
 
     private fun home(): String {
         val offers = sales.offers()
-        if (offers.isEmpty()) return page("Share My WiFi", "<p>${esc(sales.hostName())} has no plans on sale right now.</p>")
+        val signIn = """<h2>Have a username and password?</h2>
+            <form method="post" action="/login"><label>Username<br><input name="username" autocomplete="username" maxlength="32" required></label>
+            <label>Password<br><input name="password" type="password" autocomplete="current-password" maxlength="64" required></label>
+            <button type="submit">Sign in</button></form>"""
+        if (offers.isEmpty()) return page("Share My WiFi", "<p>${esc(sales.hostName())} has no plans on sale right now.</p>$signIn")
         val options = offers.joinToString("") { o ->
             """<label class="plan"><input type="radio" name="plan" value="${esc(o.id)}" required> <b>${esc(o.name)}</b> · KES ${o.priceKes}<br><small>${esc(o.describe())}</small></label>"""
         }
@@ -113,8 +118,16 @@ class PortalServer(
             <form method="post" action="/buy">$options
             <label>M-Pesa number<br><input name="phone" inputmode="tel" autocomplete="tel" placeholder="0712 345 678" required maxlength="16"></label>
             <button type="submit">Pay with M-Pesa</button></form>
-            <p><small>You will get an M-Pesa prompt on your phone. Never share your M-Pesa PIN with anyone.</small></p>""",
+            <p><small>You will get an M-Pesa prompt on your phone. Never share your M-Pesa PIN with anyone.</small></p>$signIn""",
         )
+    }
+
+    /** Signs a device in with a username and password the host gave out (family, friends, vouchers). */
+    private fun login(output: OutputStream, device: InetAddress, form: Map<String, String>) {
+        val guest = gateway.authenticate(device, form["username"].orEmpty().trim(), form["password"].orEmpty().trim())
+            ?: return send(output, 403, page("Couldn't sign in", "<p>Check the username and password, or ask the host for a new code.</p><p><a href=\"/\">Back</a></p>"))
+        gateway.registry.bindDevice(guest.username, device)
+        send(output, 200, page("You're online", "<p>This device is signed in.</p>" + proxySteps()))
     }
 
     private fun buy(output: OutputStream, device: InetAddress, form: Map<String, String>) {
@@ -164,14 +177,16 @@ class PortalServer(
     private fun online(offer: PlanOffer, c: GuestCredentials) = page(
         "You're online",
         """<p>Paid for <b>${esc(offer.name)}</b> (${esc(offer.describe())}). This device is signed in.</p>
-        <h2>One more step on this device</h2>
-        <p>Open Wi-Fi settings, tap this network, set <b>Proxy</b> to <b>Manual</b> and enter:</p>
-        <p class="box">Host: <b>${esc(proxyHost)}</b><br>Port: <b>$httpProxyPort</b></p>
+        ${proxySteps()}
         <h2>Using another app or device?</h2>
         <p>Sign in with:</p>
         <p class="box">Username: <b>${esc(c.username)}</b><br>Password: <b>${esc(c.password)}</b></p>
         <p><small>Keep these private. Anyone with them uses your time and data.</small></p>""",
     )
+
+    private fun proxySteps() = """<h2>One more step on this device</h2>
+        <p>Open Wi-Fi settings, tap this network, set <b>Proxy</b> to <b>Manual</b> and enter:</p>
+        <p class="box">Host: <b>${esc(proxyHost)}</b><br>Port: <b>$httpProxyPort</b></p>"""
 
     private fun redirect(output: OutputStream, location: String) {
         write(output, "HTTP/1.1 303 See Other\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())

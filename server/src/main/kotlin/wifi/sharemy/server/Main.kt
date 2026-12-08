@@ -26,6 +26,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 import java.security.MessageDigest
+import java.time.Clock
 
 @Serializable data class RegisterHostRequest(val phone: String, val displayName: String)
 @Serializable data class RegisterHostResponse(val hostId: String, val token: String)
@@ -45,11 +46,12 @@ private val log = LoggerFactory.getLogger("sharemywifi")
 /**
  * HTTP API used by the host app.
  *
- * @param callbackSecret random string that forms part of the M-Pesa callback URL. It keeps casual
- *   forgers away, but the real protection is that callbacks are always confirmed by STK Query.
+ * @param callbackSecret (Daraja only) random string that forms part of the M-Pesa callback URL. It keeps
+ *   casual forgers away, but the real protection is that callbacks are always confirmed by STK Query.
+ * @param paystack (Paystack only) used to check webhook signatures.
  */
-fun Application.module(payments: Payments, callbackSecret: String) {
-    require(callbackSecret.length >= 24) { "Callback secret must be at least 24 characters" }
+fun Application.module(payments: Payments, callbackSecret: String? = null, paystack: PaystackConfig? = null, clock: Clock = Clock.systemUTC()) {
+    require(callbackSecret == null || callbackSecret.length >= 24) { "Callback secret must be at least 24 characters" }
 
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
     install(StatusPages) {
@@ -106,9 +108,29 @@ fun Application.module(payments: Payments, callbackSecret: String) {
             call.respond(EarningsDto(e.paidPurchases, e.grossKes, e.platformFeeKes, e.hostShareKes))
         }
 
+        post("/v1/paystack/webhook") {
+            val raw = call.receiveText()
+            val config = paystack
+            if (config == null || !PaystackClient.verifyWebhook(
+                    config, raw, call.request.headers["Paystack-Signature"], call.request.headers["X-Paystack-Signature"], clock,
+                )
+            ) {
+                call.respond(HttpStatusCode.Unauthorized)
+                return@post
+            }
+            try {
+                val data = Json.parseToJsonElement(raw).jsonObject["data"]?.jsonObject
+                // Whatever the event says, the purchase is re-checked with Verify Transaction.
+                payments.onCallback(data?.get("reference")?.jsonPrimitive?.content, null)
+            } catch (e: Exception) {
+                log.warn("Ignoring malformed Paystack webhook: ${e.javaClass.simpleName}")
+            }
+            call.respond(HttpStatusCode.OK)
+        }
+
         post("/v1/mpesa/callback/{secret}") {
             val given = call.parameters["secret"].orEmpty()
-            if (!MessageDigest.isEqual(given.toByteArray(), callbackSecret.toByteArray())) {
+            if (callbackSecret == null || !MessageDigest.isEqual(given.toByteArray(), callbackSecret.toByteArray())) {
                 call.respond(HttpStatusCode.NotFound)
                 return@post
             }
@@ -131,19 +153,35 @@ fun Application.module(payments: Payments, callbackSecret: String) {
 
 fun main() {
     fun env(name: String) = System.getenv(name) ?: error("Missing environment variable $name")
-    val callbackSecret = env("CALLBACK_SECRET")
-    val config = DarajaConfig(
-        baseUrl = System.getenv("DARAJA_BASE_URL") ?: "https://sandbox.safaricom.co.ke",
-        consumerKey = env("DARAJA_CONSUMER_KEY"),
-        consumerSecret = env("DARAJA_CONSUMER_SECRET"),
-        shortCode = env("DARAJA_SHORTCODE"),
-        passkey = env("DARAJA_PASSKEY"),
-        transactionType = System.getenv("DARAJA_TRANSACTION_TYPE") ?: "CustomerPayBillOnline",
-        partyB = System.getenv("DARAJA_PARTY_B") ?: env("DARAJA_SHORTCODE"),
-        callbackUrl = env("PUBLIC_BASE_URL").trimEnd('/') + "/v1/mpesa/callback/" + callbackSecret,
-    )
     val store = Store(System.getenv("DATABASE_URL") ?: "jdbc:sqlite:sharemywifi.db")
-    val payments = Payments(store, DarajaClient(config), platformFeePercent = (System.getenv("PLATFORM_FEE_PERCENT") ?: "10").toInt())
+    val fee = (System.getenv("PLATFORM_FEE_PERCENT") ?: "10").toInt()
     val port = (System.getenv("PORT") ?: "8080").toInt()
-    embeddedServer(Netty, port = port) { module(payments, callbackSecret) }.start(wait = true)
+
+    when (val provider = System.getenv("PAYMENT_PROVIDER") ?: "paystack") {
+        "paystack" -> {
+            val config = PaystackConfig(
+                secretKey = env("PAYSTACK_SECRET_KEY"),
+                webhookSigningSecret = System.getenv("PAYSTACK_WEBHOOK_SECRET"),
+                customerEmailDomain = env("PAYSTACK_CUSTOMER_EMAIL_DOMAIN"),
+            )
+            val payments = Payments(store, PaystackClient(config), platformFeePercent = fee)
+            embeddedServer(Netty, port = port) { module(payments, paystack = config) }.start(wait = true)
+        }
+        "daraja" -> {
+            val callbackSecret = env("CALLBACK_SECRET")
+            val config = DarajaConfig(
+                baseUrl = System.getenv("DARAJA_BASE_URL") ?: "https://sandbox.safaricom.co.ke",
+                consumerKey = env("DARAJA_CONSUMER_KEY"),
+                consumerSecret = env("DARAJA_CONSUMER_SECRET"),
+                shortCode = env("DARAJA_SHORTCODE"),
+                passkey = env("DARAJA_PASSKEY"),
+                transactionType = System.getenv("DARAJA_TRANSACTION_TYPE") ?: "CustomerPayBillOnline",
+                partyB = System.getenv("DARAJA_PARTY_B") ?: env("DARAJA_SHORTCODE"),
+                callbackUrl = env("PUBLIC_BASE_URL").trimEnd('/') + "/v1/mpesa/callback/" + callbackSecret,
+            )
+            val payments = Payments(store, DarajaClient(config), platformFeePercent = fee)
+            embeddedServer(Netty, port = port) { module(payments, callbackSecret = callbackSecret) }.start(wait = true)
+        }
+        else -> error("PAYMENT_PROVIDER must be paystack or daraja, not $provider")
+    }
 }

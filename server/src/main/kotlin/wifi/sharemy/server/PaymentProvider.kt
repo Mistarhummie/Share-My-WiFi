@@ -25,10 +25,16 @@ sealed class StkPushResult {
 /** Safaricom's answer to "what happened to this payment prompt?". */
 enum class StkStatus { PAID, CANCELLED, FAILED, PENDING }
 
-/** The parts of M-Pesa we use. Faked in tests; [DarajaClient] in production. */
-interface Mpesa {
-    fun stkPush(phone: String, amountKes: Int, accountReference: String, description: String): StkPushResult
-    fun query(checkoutRequestId: String): StkStatus
+/**
+ * A way to send a guest an M-Pesa PIN prompt and later confirm the payment. Implemented by
+ * [DarajaClient] (Safaricom directly) and [PaystackClient]. Faked in tests.
+ */
+interface PaymentProvider {
+    /** @param reference our purchase id, unique per purchase. */
+    fun stkPush(reference: String, phone: String, amountKes: Int, description: String): StkPushResult
+
+    /** Asks the provider, never the guest or host, what happened. Must only say PAID for the full amount. */
+    fun query(checkoutRequestId: String, expectedAmountKes: Int): StkStatus
 }
 
 data class DarajaConfig(
@@ -53,7 +59,7 @@ class DarajaClient(
     private val config: DarajaConfig,
     private val clock: Clock = Clock.systemUTC(),
     private val http: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(),
-) : Mpesa {
+) : PaymentProvider {
     private var token: String? = null
     private var tokenExpires: Instant = Instant.EPOCH
 
@@ -80,7 +86,8 @@ class DarajaClient(
         return timestamp to password
     }
 
-    override fun stkPush(phone: String, amountKes: Int, accountReference: String, description: String): StkPushResult {
+    override fun stkPush(reference: String, phone: String, amountKes: Int, description: String): StkPushResult {
+        val accountReference = "SMW" + reference.takeLast(8)
         val (timestamp, password) = timestampAndPassword()
         val payload = buildJsonObject {
             put("BusinessShortCode", config.shortCode)
@@ -109,7 +116,8 @@ class DarajaClient(
         }
     }
 
-    override fun query(checkoutRequestId: String): StkStatus {
+    // STK Query does not return the amount; Daraja only ever charges the amount we sent in stkPush.
+    override fun query(checkoutRequestId: String, expectedAmountKes: Int): StkStatus {
         val (timestamp, password) = timestampAndPassword()
         val payload = buildJsonObject {
             put("BusinessShortCode", config.shortCode)

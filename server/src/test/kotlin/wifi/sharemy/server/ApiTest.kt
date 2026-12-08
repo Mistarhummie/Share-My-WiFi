@@ -20,9 +20,17 @@ import kotlin.test.assertTrue
 class ApiTest {
     private val secret = "test-callback-secret-0123456789"
     private val mpesa = FakeMpesa()
+    private val clock = MutableClock(java.time.Instant.ofEpochSecond(1_800_000_000))
+    private val paystack = PaystackConfig(secretKey = "sk_test_x", webhookSigningSecret = "whsec_test", customerEmailDomain = "example.test")
+
+    private fun sign(t: Long, body: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA512")
+        mac.init(javax.crypto.spec.SecretKeySpec("whsec_test".toByteArray(), "HmacSHA512"))
+        return "t=$t,v1=whk_1:" + mac.doFinal("$t.$body".toByteArray()).joinToString("") { "%02x".format(it) }
+    }
 
     private fun api(block: suspend ApplicationTestBuilder.() -> Unit) = testApplication {
-        application { module(Payments(Store("jdbc:sqlite::memory:"), mpesa, MutableClock()), secret) }
+        application { module(Payments(Store("jdbc:sqlite::memory:"), mpesa, clock), secret, paystack, clock) }
         block()
     }
 
@@ -67,6 +75,37 @@ class ApiTest {
         val redeem = client.post("/v1/purchases/$purchaseId/redeem") { header("Authorization", auth) }
         assertEquals("60", field(redeem.bodyAsText(), "durationMinutes"))
         assertEquals(HttpStatusCode.Conflict, client.post("/v1/purchases/$purchaseId/redeem") { header("Authorization", auth) }.status)
+    }
+
+    @Test
+    fun `Paystack webhook needs a valid fresh signature, and payment is still re-verified`() = api {
+        val token = field(client.post("/v1/hosts") {
+            contentType(ContentType.Application.Json); setBody("""{"phone":"0712345678","displayName":"Njeri"}""")
+        }.bodyAsText(), "token")
+        val planId = field(client.post("/v1/plans") {
+            header("Authorization", "Bearer $token"); contentType(ContentType.Application.Json)
+            setBody("""{"name":"1 hour","priceKes":20,"durationMinutes":60}""")
+        }.bodyAsText(), "id")
+        val purchaseId = field(client.post("/v1/purchases") {
+            header("Authorization", "Bearer $token"); contentType(ContentType.Application.Json)
+            setBody("""{"planId":"$planId","guestPhone":"0722000111"}""")
+        }.bodyAsText(), "id")
+        val ref = mpesa.pushes.single().third
+        val body = """{"event":"charge.success","data":{"reference":"$ref","status":"success","amount":2000}}"""
+        val now = clock.now.epochSecond
+        suspend fun status() = field(client.get("/v1/purchases/$purchaseId") { header("Authorization", "Bearer $token") }.bodyAsText(), "status")
+
+        // Unsigned, wrongly signed and stale webhooks are refused.
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/v1/paystack/webhook") { setBody(body) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/v1/paystack/webhook") { header("Paystack-Signature", sign(now, body + " ")); setBody(body) }.status)
+        assertEquals(HttpStatusCode.Unauthorized, client.post("/v1/paystack/webhook") { header("Paystack-Signature", sign(now - 600, body)); setBody(body) }.status)
+
+        // A correctly signed webhook still isn't trusted until Verify Transaction agrees.
+        assertEquals(HttpStatusCode.OK, client.post("/v1/paystack/webhook") { header("Paystack-Signature", sign(now, body)); setBody(body) }.status)
+        assertEquals("PENDING", status())
+        mpesa.statuses[ref] = StkStatus.PAID
+        assertEquals(HttpStatusCode.OK, client.post("/v1/paystack/webhook") { header("Paystack-Signature", sign(now, body)); setBody(body) }.status)
+        assertEquals("PAID", status())
     }
 
     @Test

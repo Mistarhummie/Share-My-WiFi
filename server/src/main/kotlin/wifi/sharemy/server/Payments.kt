@@ -17,15 +17,15 @@ data class Earnings(val paidPurchases: Int, val grossKes: Long, val platformFeeK
  * Hosts, plans and M-Pesa purchases.
  *
  * Trust rules:
- * - A purchase becomes PAID only after Safaricom's own STK Query says so. A callback is a hint to go
- *   and check, never proof: Daraja callbacks are not signed, so anyone who learns the URL could forge one.
+ * - A purchase becomes PAID only after the payment provider's own status API says so. A callback or
+ *   webhook is a hint to go and check, never proof (Daraja callbacks are not even signed).
  * - The amount is always the plan's price, set by the server, never by the client.
  * - A purchase can be settled once and redeemed once.
  * - STK prompts to one phone number are rate limited, so nobody can use us to spam a stranger's phone.
  */
 class Payments(
     private val store: Store,
-    private val mpesa: Mpesa,
+    private val provider: PaymentProvider,
     private val clock: Clock = Clock.systemUTC(),
     private val platformFeePercent: Int = 10,
     private val random: SecureRandom = SecureRandom(),
@@ -90,7 +90,7 @@ class Payments(
             createdAt = now, updatedAt = now, lastQueriedAt = null, redeemedAt = null,
         )
         store.insertPurchase(purchase)
-        return when (val r = mpesa.stkPush(phone, plan.priceKes, "SMW" + purchase.id.takeLast(8), "WiFi ${plan.name}")) {
+        return when (val r = provider.stkPush(purchase.id, phone, plan.priceKes, "WiFi ${plan.name}")) {
             is StkPushResult.Accepted -> {
                 store.setCheckout(purchase.id, r.checkoutRequestId, now)
                 store.purchase(purchase.id)!!
@@ -132,7 +132,7 @@ class Payments(
     private fun reconcile(p: Purchase, receiptHint: String? = null): StkStatus {
         val now = clock.instant()
         store.markQueried(p.id, now)
-        val status = mpesa.query(p.checkoutRequestId!!)
+        val status = provider.query(p.checkoutRequestId!!, p.amountKes)
         when (status) {
             StkStatus.PAID -> {
                 // The receipt number is only a record for support; a reused or malformed one is dropped.

@@ -18,13 +18,13 @@ class MutableClock(var now: Instant = Instant.parse("2026-12-08T09:00:00Z")) : C
 }
 
 /** Fake M-Pesa: records prompts; the test decides what Safaricom's query will say. */
-class FakeMpesa : Mpesa {
+class FakeMpesa : PaymentProvider {
     val pushes = mutableListOf<Triple<String, Int, String>>()
     val statuses = mutableMapOf<String, StkStatus>()
     var reject = false
     var queries = 0
 
-    override fun stkPush(phone: String, amountKes: Int, accountReference: String, description: String): StkPushResult {
+    override fun stkPush(reference: String, phone: String, amountKes: Int, description: String): StkPushResult {
         if (reject) return StkPushResult.Rejected("declined")
         val id = "ws_CO_${pushes.size + 1}"
         pushes += Triple(phone, amountKes, id)
@@ -32,7 +32,7 @@ class FakeMpesa : Mpesa {
         return StkPushResult.Accepted(id)
     }
 
-    override fun query(checkoutRequestId: String): StkStatus {
+    override fun query(checkoutRequestId: String, expectedAmountKes: Int): StkStatus {
         queries++
         return statuses[checkoutRequestId] ?: StkStatus.FAILED
     }
@@ -176,5 +176,31 @@ class PaymentsTest {
         mpesa.reject = true
         assertEquals(502, assertFailsWith<ApiError> { payments.startPurchase(host, plan.id, "0722000111") }.status)
         assertEquals(0, store.pendingForGuest("254722000111"))
+    }
+}
+
+class PaystackTest {
+    @Test
+    fun `only success for the exact KES amount counts as paid`() {
+        assertEquals(StkStatus.PAID, PaystackClient.statusFrom("success", 2000, "KES", 20))
+        assertEquals(StkStatus.FAILED, PaystackClient.statusFrom("success", 100, "KES", 20))
+        assertEquals(StkStatus.FAILED, PaystackClient.statusFrom("success", 2000, "NGN", 20))
+        assertEquals(StkStatus.PENDING, PaystackClient.statusFrom("abandoned", null, null, 20))
+        assertEquals(StkStatus.PENDING, PaystackClient.statusFrom("ongoing", null, null, 20))
+        assertEquals(StkStatus.FAILED, PaystackClient.statusFrom("failed", 2000, "KES", 20))
+        assertEquals(StkStatus.FAILED, PaystackClient.statusFrom("reversed", 2000, "KES", 20))
+    }
+
+    @Test
+    fun `legacy signature is checked against the secret key`() {
+        val config = PaystackConfig(secretKey = "sk_test_x", customerEmailDomain = "example.test")
+        val body = """{"event":"charge.success"}"""
+        val mac = javax.crypto.Mac.getInstance("HmacSHA512")
+        mac.init(javax.crypto.spec.SecretKeySpec("sk_test_x".toByteArray(), "HmacSHA512"))
+        val sig = mac.doFinal(body.toByteArray()).joinToString("") { "%02x".format(it) }
+        val clock = MutableClock()
+        kotlin.test.assertTrue(PaystackClient.verifyWebhook(config, body, null, sig, clock))
+        kotlin.test.assertFalse(PaystackClient.verifyWebhook(config, body + "x", null, sig, clock))
+        kotlin.test.assertFalse(PaystackClient.verifyWebhook(config, body, null, null, clock))
     }
 }

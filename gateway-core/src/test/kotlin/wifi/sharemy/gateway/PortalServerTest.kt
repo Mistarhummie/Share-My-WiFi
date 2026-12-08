@@ -120,6 +120,15 @@ class PortalServerTest {
     }
 
     @Test
+    fun `a guest code signs the device in`() {
+        val c = registry.add("Family", GuestLimits())
+        assertTrue(post("/login", "username=${c.username}&password=wrong").startsWith("HTTP/1.1 403"))
+        assertEquals(null, registry.guestForDevice(InetAddress.getLoopbackAddress()))
+        assertTrue(post("/login", "username=${c.username}&password=${c.password}").contains("This device is signed in"))
+        assertEquals(c.username, registry.guestForDevice(InetAddress.getLoopbackAddress())?.username)
+    }
+
+    @Test
     fun `oversized forms are refused`() {
         assertTrue(post("/buy", "phone=" + "1".repeat(5000)).startsWith("HTTP/1.1 400"))
         assertTrue(sales.started.isEmpty())
