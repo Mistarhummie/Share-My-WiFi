@@ -15,7 +15,7 @@ class Socks5Server(
     gateway: Gateway,
     bindAddress: InetAddress,
     port: Int = 0,
-) : ProxyServer(gateway, bindAddress, port) {
+) : GuestServer(gateway, bindAddress, port) {
 
     override fun handle(client: Socket) {
         val input = DataInputStream(client.getInputStream())
@@ -24,22 +24,26 @@ class Socks5Server(
         // Greeting: VER, NMETHODS, METHODS...
         if (input.readUnsignedByte() != 5) return
         val methods = ByteArray(input.readUnsignedByte()).also(input::readFully)
-        if (methods.none { it == METHOD_USERPASS }) {
+        val signedInDevice = gateway.registry.guestForDevice(client.inetAddress)
+        val guest: Guest
+        if (methods.any { it == METHOD_USERPASS }) {
+            output.write(byteArrayOf(5, METHOD_USERPASS))
+            // RFC 1929: VER(1), ULEN, UNAME, PLEN, PASSWD
+            if (input.readUnsignedByte() != 1) return
+            val username = String(ByteArray(input.readUnsignedByte()).also(input::readFully), Charsets.UTF_8)
+            val password = String(ByteArray(input.readUnsignedByte()).also(input::readFully), Charsets.UTF_8)
+            guest = gateway.authenticate(client.inetAddress, username, password) ?: run {
+                output.write(byteArrayOf(1, 1))
+                return
+            }
+            output.write(byteArrayOf(1, 0))
+        } else if (signedInDevice != null && methods.any { it == METHOD_NO_AUTH }) {
+            output.write(byteArrayOf(5, METHOD_NO_AUTH))
+            guest = signedInDevice
+        } else {
             output.write(byteArrayOf(5, METHOD_NONE_ACCEPTABLE))
             return
         }
-        output.write(byteArrayOf(5, METHOD_USERPASS))
-
-        // RFC 1929: VER(1), ULEN, UNAME, PLEN, PASSWD
-        if (input.readUnsignedByte() != 1) return
-        val username = String(ByteArray(input.readUnsignedByte()).also(input::readFully), Charsets.UTF_8)
-        val password = String(ByteArray(input.readUnsignedByte()).also(input::readFully), Charsets.UTF_8)
-        val guest = gateway.authenticate(client.inetAddress, username, password)
-        if (guest == null) {
-            output.write(byteArrayOf(1, 1))
-            return
-        }
-        output.write(byteArrayOf(1, 0))
 
         // Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
         if (input.readUnsignedByte() != 5) return
@@ -87,6 +91,7 @@ class Socks5Server(
     }
 
     private companion object {
+        const val METHOD_NO_AUTH: Byte = 0x00
         const val METHOD_USERPASS: Byte = 0x02
         const val METHOD_NONE_ACCEPTABLE: Byte = 0xFF.toByte()
         const val CMD_CONNECT = 1

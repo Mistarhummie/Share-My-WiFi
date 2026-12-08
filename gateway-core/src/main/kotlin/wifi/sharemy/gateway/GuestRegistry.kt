@@ -1,5 +1,6 @@
 package wifi.sharemy.gateway
 
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Clock
@@ -77,6 +78,7 @@ class GuestRegistry(
 ) {
     private val guests = ConcurrentHashMap<String, Guest>()
     private val listeners = mutableListOf<(Guest) -> Unit>()
+    private val devices = HashMap<InetAddress, String>()
 
     fun add(label: String, limits: GuestLimits): GuestCredentials {
         val username = "g" + randomString(USERNAME_ALPHABET, 7)
@@ -105,12 +107,36 @@ class GuestRegistry(
 
     fun find(username: String): Guest? = guests[username]
 
+    /**
+     * Signs a guest's device in by its address on the guest network, so apps that cannot send proxy
+     * passwords (most Android apps, some iPhone apps) still work. One device per guest: binding a new
+     * device replaces the old one.
+     *
+     * Trade-off: another guest on the same Wi-Fi group who copies this address could ride on the
+     * session. Guests using the guest app (password-based) are not exposed to this.
+     */
+    fun bindDevice(username: String, device: InetAddress) {
+        val guest = guests[username] ?: throw IllegalArgumentException("Unknown guest")
+        synchronized(devices) {
+            devices.entries.removeIf { it.value == guest.username }
+            devices[device] = guest.username
+        }
+    }
+
+    /** The guest signed in on this device, if their access is still valid. */
+    fun guestForDevice(device: InetAddress): Guest? {
+        val username = synchronized(devices) { devices[device] } ?: return null
+        val guest = guests[username] ?: return null
+        return guest.takeIf { it.denialReason(clock.instant()) == null }
+    }
+
     fun all(): List<Guest> = guests.values.sortedBy { it.createdAt }
 
     /** Cuts a guest off immediately, including their open connections. */
     fun revoke(username: String) {
         val guest = guests[username] ?: return
         guest.revoked = true
+        synchronized(devices) { devices.entries.removeIf { it.value == username } }
         synchronized(listeners) { listeners.toList() }.forEach { it(guest) }
     }
 

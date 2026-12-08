@@ -12,13 +12,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 
 /**
- * Accept loop shared by the proxy front ends.
+ * Accept loop shared by everything guests can talk to: the proxies and the payment portal.
  *
  * It binds to one address only: the host's address on the private Wi-Fi group. Binding to the
  * wildcard address would also expose the proxy on the home Wi-Fi or mobile network, so it is
  * refused outright.
  */
-abstract class ProxyServer(
+abstract class GuestServer(
     protected val gateway: Gateway,
     private val bindAddress: InetAddress,
     private val port: Int,
@@ -37,7 +37,7 @@ abstract class ProxyServer(
 
     val localPort: Int get() = server?.localPort ?: error("Not started")
 
-    fun start(): ProxyServer {
+    fun start(): GuestServer {
         val s = ServerSocket()
         s.reuseAddress = true
         s.bind(InetSocketAddress(bindAddress, port), 128)

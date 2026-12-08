@@ -166,6 +166,32 @@ class Socks5ServerTest {
     }
 
     @Test
+    fun `a signed-in device connects without a password, until access ends`() {
+        val creds = registry.add("Amina", GuestLimits(duration = Duration.ofMinutes(30)))
+        assertEquals(0xFF, connect(null, "example.test").second, "not signed in yet")
+        registry.bindDevice(creds.username, InetAddress.getLoopbackAddress())
+        val s = Socket(InetAddress.getLoopbackAddress(), server.localPort).apply { soTimeout = 5000 }
+        val out = s.getOutputStream(); val input = DataInputStream(s.getInputStream())
+        out.write(byteArrayOf(5, 1, 0))
+        assertEquals(5, input.readUnsignedByte()); assertEquals(0, input.readUnsignedByte())
+        val h = "example.test".toByteArray()
+        out.write(byteArrayOf(5, 1, 0, 3, h.size.toByte()) + h + byteArrayOf(1, 187.toByte()))
+        assertEquals(0, ByteArray(10).also(input::readFully)[1].toInt())
+        assertEquals("hi", roundTrip(s, "hi"))
+        s.close()
+        clock.advance(Duration.ofMinutes(31))
+        assertEquals(0xFF, connect(null, "example.test").second, "expired guests are signed out")
+    }
+
+    @Test
+    fun `revoking a guest signs their device out`() {
+        val creds = registry.add("Amina", GuestLimits())
+        registry.bindDevice(creds.username, InetAddress.getLoopbackAddress())
+        registry.revoke(creds.username)
+        assertEquals(null, registry.guestForDevice(InetAddress.getLoopbackAddress()))
+    }
+
+    @Test
     fun `refuses to listen on every interface`() {
         val e = runCatching { Socks5Server(gateway, InetAddress.getByName("0.0.0.0")) }.exceptionOrNull()
         assertTrue(e is IllegalArgumentException)

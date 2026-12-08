@@ -13,14 +13,15 @@ import java.util.Base64
  * and port in their Wi-Fi proxy settings and sign in with their guest username and password.
  *
  * Supports CONNECT (all HTTPS traffic) and plain-HTTP requests in absolute form. Every request needs
- * Proxy-Authorization: Basic. Each proxy connection carries one upstream connection; plain-HTTP
+ * Proxy-Authorization: Basic, unless the guest's device was signed in after paying on the portal
+ * (see [GuestRegistry.bindDevice]). Each proxy connection carries one upstream connection; plain-HTTP
  * requests are forced to "Connection: close" so a guest cannot switch destinations mid-connection.
  */
 class HttpProxyServer(
     gateway: Gateway,
     bindAddress: InetAddress,
     port: Int = 0,
-) : ProxyServer(gateway, bindAddress, port) {
+) : GuestServer(gateway, bindAddress, port) {
 
     override fun handle(client: Socket) {
         val input = client.getInputStream()
@@ -35,7 +36,8 @@ class HttpProxyServer(
             if (i <= 0) null else line.substring(0, i).trim() to line.substring(i + 1).trim()
         }
 
-        val guest = credentials(headers)?.let { (u, p) -> gateway.authenticate(client.inetAddress, u, p) }
+        val creds = credentials(headers)
+        val guest = (if (creds != null) gateway.authenticate(client.inetAddress, creds.first, creds.second) else gateway.registry.guestForDevice(client.inetAddress))
             ?: return respond(output, 407, "Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"Share My WiFi\"\r\n")
 
         if (method.equals("CONNECT", ignoreCase = true)) {

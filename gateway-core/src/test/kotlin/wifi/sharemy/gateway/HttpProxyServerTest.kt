@@ -86,6 +86,15 @@ class HttpProxyServerTest {
     }
 
     @Test
+    fun `a signed-in device needs no proxy password`() {
+        val c = registry.add("Amina", GuestLimits())
+        registry.bindDevice(c.username, InetAddress.getLoopbackAddress())
+        val s = open()
+        s.getOutputStream().write("CONNECT example.test:443 HTTP/1.1\r\n\r\n".toByteArray())
+        assertTrue(statusLine(s).contains(" 200 "))
+    }
+
+    @Test
     fun `authority parsing`() {
         assertEquals("example.com" to 443, HttpProxyServer.splitAuthority("example.com:443", -1))
         assertEquals("::1" to 22, HttpProxyServer.splitAuthority("[::1]:22", -1))
